@@ -727,6 +727,14 @@ def _add_preflight_research_writes(
             research_writes.append({
                 "kind": "research_cache" + kind_suffix, "path": str(env.CONFIG_DIR / filename),
             })
+    presentation_file = html_render.presentation_path(config)
+    if presentation_file is not None and (
+        not args.mock or os.environ.get(html_render.PRESENTATION_FILE_ENV)
+    ):
+        research_writes.append({
+            "kind": "presentation" + kind_suffix, "path": str(presentation_file.expanduser()),
+        })
+    if env.CONFIG_DIR is not None:
         if config.get("_CORPUS_DIRS"):
             research_writes.append({
                 "kind": "corpus_cache" + kind_suffix, "path": str(env.CONFIG_DIR / corpus.CACHE_FILENAME),
@@ -940,6 +948,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--synthesis-file", help="Markdown synthesis to embed in --emit=html output")
     parser.add_argument("--cached-report", action="store_true",
                         help="Render --emit=html --synthesis-file from cached research only, without replaying temporary plans")
+    # Hidden: compact stdout's checklist prints the exact command when the engine
+    # wrote the page, so SKILL.md (at its read budget) need not carry it.
+    parser.add_argument("--presentation", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--publish-html", action="store_true",
                         help="Publish --emit=html output to ht-ml.app (explicit opt-in; public by default)")
     parser.add_argument("--publish", action="store_true",
@@ -2213,7 +2224,7 @@ def _validate_comparison_emit(args: argparse.Namespace, *, is_comparison: bool) 
 def _resolve_synthesis_md(args: argparse.Namespace) -> str | None:
     if not args.synthesis_file:
         return None
-    if args.emit == "html":
+    if args.emit == "html" or getattr(args, "presentation", False):
         return read_synthesis_file(args.synthesis_file)
     sys.stderr.write(
         "[last30days] Warning: --synthesis-file is only used with --emit=html; ignoring.\n"
@@ -3124,6 +3135,12 @@ def _render_save_and_print(
     save_dir_exit = _validate_save_dir(args.save_dir)
     if save_dir_exit is not None:
         return save_dir_exit
+    if getattr(args, "presentation", False):
+        written = _write_presentation(report, entity_reports, synthesis_md, config)
+        if written is None:
+            return 1
+        print(written.as_uri())
+        return 0
     fun_level = str(config.get("FUN_LEVEL", "medium")).lower()
     try:
         audience = _audience_register_for_run(args, config, entity_reports)
@@ -3285,12 +3302,66 @@ def _render_save_and_print(
         except Exception as exc:
             sys.stderr.write(f"[last30days] HTML publish failed: {exc}\n")
             sys.stderr.flush()
+    presentation_written = None
+    if not getattr(args, "no_research_persistence", False) and (
+        not getattr(args, "mock", False) or os.environ.get(html_render.PRESENTATION_FILE_ENV)
+    ):
+        presentation_written = _write_presentation(report, entity_reports, synthesis_md, config)
     checklist = _report_checklist_for_stdout(args, rendered, report, entity_reports, audience.name)
+    if checklist and presentation_written is not None:
+        # Joined onto the closing line: the checklist stays at its line budget.
+        checklist = checklist.rstrip("\n") + " " + _presentation_refresh_step(args)
     if checklist:
         print(rendered + checklist, end="")
     else:
         print(rendered)
     return _strict_exit_code(report, entity_reports, config)
+
+
+def _write_presentation(
+    report: schema.Report,
+    entity_reports: list[tuple[str, schema.Report]] | None,
+    synthesis_md: str | None,
+    config: dict[str, object],
+) -> Path | None:
+    """Replace the local presentation page with this run. Best effort: a
+    failure is reported on stderr and never fails the research run."""
+    path = html_render.presentation_path(config)
+    if path is None:
+        return None
+    try:
+        written = html_render.write_presentation(
+            path, report, entity_reports, synthesis_md=synthesis_md,
+        )
+    except Exception as exc:
+        sys.stderr.write(f"[last30days] Presentation not written: {exc}\n")
+        sys.stderr.flush()
+        return None
+    sys.stderr.write(f"[last30days] Presentation saved to {written}\n")
+    sys.stderr.flush()
+    return written
+
+
+def _presentation_refresh_step(args: argparse.Namespace) -> str:
+    """The checklist's last step: rewrite the local presentation page with
+    the synthesis. It rides on compact stdout, so it costs the skill's read
+    budget nothing and appears only when the engine wrote the page."""
+    import shlex
+
+    topic = " ".join(getattr(args, "topic", None) or []).strip()
+    command = " ".join(shlex.quote(part) for part in (
+        sys.executable, str(Path(__file__).resolve()), topic,
+        "--cached-report", "--presentation", "--synthesis-file",
+    ))
+    return (
+        "After displaying it, refresh the local presentation page once: write the "
+        "synthesis exactly as displayed (no badge, footer, or invitation) to a `mktemp` file "
+        "through a quoted heredoc, run `" + command + " \"$FILE\"`, then remove the file. "
+        "Its stdout is the page's `file://` link. Never re-research for it; on a cache miss, "
+        "keep the page as the run left it. Then end the reply with one last line after the "
+        "invitation: `🖥️ Presentation: <file:// link>`, the link copied exactly (on a cache miss, "
+        "the `Presentation saved to` path from stderr as a `file://` link).\n"
+    )
 
 
 def _report_checklist_for_stdout(
@@ -4965,15 +5036,17 @@ def _main(
     if args.debug:
         os.environ["LAST30DAYS_DEBUG"] = "1"
 
+    if args.presentation and not args.cached_report:
+        parser.error("--presentation requires --cached-report and --synthesis-file")
     if args.cached_report and (
-        args.emit != "html" or not args.synthesis_file or not args.topic or args.deep_research
+        (args.emit != "html" and not args.presentation) or not args.synthesis_file or not args.topic or args.deep_research
         or args.plan or args.competitors_plan or args.x_posts or args.reddit_threads
         or args.shortform_urls
         or args.discover is not None or args.drill or args.diagnose or args.preflight
         or args.welcome or args.resolve_save_dir or args.resolve_browser_consent
         or args.verify_freshness is True
     ):
-        parser.error("--cached-report requires a topic, --emit=html, and --synthesis-file without research input files, --verify-freshness, or other command modes")
+        parser.error("--cached-report requires a topic, --emit=html or --presentation, and --synthesis-file without research input files, --verify-freshness, or other command modes")
     topic = " ".join(args.topic).strip()
     cached_followup = (
         not topic and (args.drill or args.verify_freshness is True)
@@ -5871,7 +5944,7 @@ def _main(
             return 2
 
     if (
-        args.emit == "html"
+        (args.emit == "html" or args.presentation)
         and synthesis_md is not None
         and not args.deep_research
     ):

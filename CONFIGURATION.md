@@ -86,6 +86,8 @@ The footer line `📎 Raw results saved to <resolved memory directory>/<slug>-ra
 
 Every completed research pass writes a structured `last-report.json` cache beside `last-run.json`. HTML follow-up renders use it so `--emit=html --synthesis-file` can reuse report metadata/footer without fetching sources again; `--drill <target>` uses it as the grounded starting point for targeted re-research; bare `--verify-freshness` updates only the cached report's claim verdicts. Reuse is intentionally short-lived: `LAST30DAYS_REPORT_CACHE_TTL_SECONDS` defaults to `3600` (one hour). Set it to another integer number of seconds to tune the window, or `0` to disable report-cache reuse and post-run follow-ups.
 
+Every research run also replaces one local presentation page, `latest.html` beside `last-report.json` (`~/.config/last30days/latest.html` by default). It is a styled, self-contained view of the run: headline stats, story cards, the community quote wall, Polymarket odds, and a source breakdown; local corpus evidence never appears in it. The engine prints `[last30days] Presentation saved to <path>` on stderr. After the model writes its report, the skill runs `--cached-report --presentation --synthesis-file <file>` to rewrite the same page with the synthesis on top (no new research; the page's `file://` link is printed on stdout), and the reply ends with a last line after the invitation, `🖥️ Presentation: file:///…/latest.html`, so you can open the page. The page is never uploaded, and the next search overwrites it. `LAST30DAYS_PRESENTATION_FILE=<path>` (env or `.env`) moves it; `LAST30DAYS_PRESENTATION_FILE=off` turns it off. `--mock` runs skip it unless the variable is set.
+
 ---
 
 ## First-run onboarding

@@ -298,7 +298,7 @@ def test_cli_preflight_keeps_diagnosed_sources_with_research_write_plan(monkeypa
     assert payload["local_writes"] == [
         {"kind": "research_cache", "path": str(env.CONFIG_DIR / name)}
         for name in ("last-run.json", "last-report.json")
-    ]
+    ] + [{"kind": "presentation", "path": str(env.CONFIG_DIR / "latest.html")}]
 
 
 def test_cli_preflight_reports_explicit_save_dir(monkeypatch, tmp_path):
@@ -481,6 +481,7 @@ def test_cli_preflight_requires_mcp_save_for_research_persistence(
         ("engine_cache_on_first_use", str(engine_dir)),
         ("research_cache_on_save", str(config_dir / "last-run.json")),
         ("research_cache_on_save", str(config_dir / "last-report.json")),
+        ("presentation_on_save", str(config_dir / "latest.html")),
         ("corpus_cache_on_save", str(config_dir / corpus.CACHE_FILENAME)),
     }
     if export_enabled:
@@ -569,7 +570,7 @@ def test_cli_preflight_omits_disabled_corpus_and_library_writes(monkeypatch, cap
     assert cli.main() == 0
     plan = json.loads(capsys.readouterr().out)
     from lib import rust_accel
-    expected_kinds = {"research_cache"}
+    expected_kinds = {"research_cache", "presentation"}
     if rust_accel.would_auto_install_on_run():
         expected_kinds.add("native_core_on_first_run")
     assert {write["kind"] for write in plan["local_writes"] + plan["conditional_writes"]} == expected_kinds

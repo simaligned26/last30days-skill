@@ -7,10 +7,11 @@ import re
 import secrets
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from datetime import date
+from datetime import date, datetime
+from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import registers, render, schema
+from . import env, registers, render, schema
 from .library import LibraryEntry, public_markdown
 
 
@@ -1193,3 +1194,512 @@ def _wrap_in_template(body: str, colophon: str, title: str) -> str:
         lambda match: replacements[match.group(0)],
         HTML_TEMPLATE,
     )
+
+
+# --- local presentation page (latest.html) ---------------------------------
+#
+# Every research run rewrites one file (``latest.html`` in the config
+# directory by default), so the newest search replaces the last. After the
+# model writes its synthesis, ``--cached-report --presentation
+# --synthesis-file`` rewrites the same file with the synthesis on top. The
+# page is built from the structured report: story cards from the clusters the
+# report shows, a quote wall from the compact output's quote pool, Polymarket
+# odds, and a source breakdown. Local corpus evidence never appears in it.
+
+PRESENTATION_FILE_ENV = "LAST30DAYS_PRESENTATION_FILE"
+PRESENTATION_DEFAULT_FILENAME = "latest.html"
+_PRES_DISABLED_VALUES = frozenset({"", "0", "off", "false", "no", "none"})
+
+PRESENTATION_STORY_LIMIT = 8
+PRESENTATION_ITEMS_PER_STORY = 3
+PRESENTATION_QUOTE_LIMIT = 12
+PRESENTATION_MARKET_LIMIT = 5
+
+_PRES_QUOTE_HEAD = re.compile(r'^"(?P<quote>.*)"\s+(?P<attribution>.*)$')
+_PRES_QUOTE_KINDS = ("top comment", "#2 comment", "post", "said")
+
+
+def presentation_path(config: dict[str, object] | None = None) -> Path | None:
+    """Where the presentation lives, or None when it is turned off.
+
+    ``LAST30DAYS_PRESENTATION_FILE`` (process env first, then the config
+    file) names the file; ``off`` or an empty value disables it. Without a
+    setting it is ``latest.html`` beside ``last-report.json``.
+    """
+    import os
+
+    raw = os.environ.get(PRESENTATION_FILE_ENV)
+    if raw is None and config is not None:
+        configured = config.get(PRESENTATION_FILE_ENV)
+        raw = None if configured is None else str(configured)
+    if raw is not None:
+        if raw.strip().lower() in _PRES_DISABLED_VALUES:
+            return None
+        return Path(raw.strip()).expanduser()
+    if env.CONFIG_DIR is None:
+        return None
+    return env.CONFIG_DIR / PRESENTATION_DEFAULT_FILENAME
+
+
+def render_presentation(
+    report: schema.Report,
+    entity_reports: Sequence[tuple[str, schema.Report]] | None = None,
+    *,
+    synthesis_md: str | None = None,
+) -> str:
+    """The whole presentation document for a single or comparison run."""
+    entities = list(entity_reports or [])
+    reports = [
+        (label, schema.without_sources(entity, {"corpus"})) for label, entity in entities
+    ] or [(report.topic, schema.without_sources(report, {"corpus"}))]
+    topic = " vs ".join(label for label, _ in entities) if entities else report.topic
+    primary = reports[0][1]
+
+    stories_by_entity = [(label, _pres_stories(entity)) for label, entity in reports]
+    quotes = [quote for _, entity in reports for quote in _pres_quotes(entity)][:PRESENTATION_QUOTE_LIMIT]
+    markets = [market for _, entity in reports for market in _pres_markets(entity)][:PRESENTATION_MARKET_LIMIT]
+    source_counts = _pres_source_counts([entity for _, entity in reports])
+
+    sections = [
+        _pres_hero(topic, primary, source_counts, stories_by_entity, quotes),
+        _pres_synthesis_section(synthesis_md),
+    ]
+    comparison = len(reports) > 1
+    for label, stories in stories_by_entity:
+        sections.append(_pres_stories_section(stories, label if comparison else None))
+    sections.append(_pres_quotes_section(quotes))
+    sections.append(_pres_markets_section(markets))
+    sections.append(_pres_sources_section(source_counts))
+    sections.append(_pres_colophon(topic, primary))
+    body = "\n".join(section for section in sections if section)
+    return _PRES_TEMPLATE.format(
+        title=html.escape(topic),
+        css=_PRES_CSS,
+        body=body,
+    )
+
+
+def write_presentation(
+    path: Path,
+    report: schema.Report,
+    entity_reports: Sequence[tuple[str, schema.Report]] | None = None,
+    *,
+    synthesis_md: str | None = None,
+) -> Path:
+    """Render and replace the presentation file atomically."""
+    import os
+    import tempfile
+
+    rendered = render_presentation(report, entity_reports, synthesis_md=synthesis_md)
+    target = path.expanduser().resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, staging = tempfile.mkstemp(dir=target.parent, prefix=".presentation-", suffix=".html")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(rendered)
+        os.chmod(staging, 0o600)
+        os.replace(staging, target)
+    except BaseException:
+        try:
+            os.unlink(staging)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+# --- data ------------------------------------------------------------------
+
+
+def _pres_stories(report: schema.Report) -> list[dict]:
+    by_id = {candidate.candidate_id: candidate for candidate in report.ranked_candidates}
+    clusters = render._clusters_clearing_relevance_floor(report, report.clusters)
+    stories: list[dict] = []
+    for cluster in clusters[:PRESENTATION_STORY_LIMIT]:
+        rep_ids = render._qualifying_representative_ids(cluster, by_id, limit=PRESENTATION_ITEMS_PER_STORY)
+        items = [_pres_story_item(by_id[cid]) for cid in rep_ids if cid in by_id]
+        stories.append({
+            "title": render._safe_title(cluster.title),
+            "sources": [render._source_label(source) for source in cluster.sources],
+            "count": len(cluster.candidate_ids),
+            "score": cluster.score,
+            "uncertainty": cluster.uncertainty,
+            "items": items,
+        })
+    return stories
+
+
+def _pres_story_item(candidate: schema.Candidate) -> dict:
+    primary = schema.candidate_primary_item(candidate)
+    source = primary.source if primary else candidate.source
+    return {
+        "title": render._safe_title(candidate.title),
+        "url": candidate.url or "",
+        "source": source,
+        "source_label": render._source_label(source),
+        "actor": render._format_actor(primary) or "",
+        "date": (primary.published_at or "")[:10] if primary else "",
+        "engagement": _pres_tidy_engagement(render._format_engagement(primary) or ""),
+    }
+
+
+def _pres_tidy_engagement(text: str) -> str:
+    """``[8,446ratings]`` reads as ``8,446 ratings`` on the page."""
+    text = text.strip().removeprefix("[").removesuffix("]")
+    return re.sub(r"(\d)([A-Za-z])", r"\1 \2", text)
+
+
+def _pres_quotes(report: schema.Report) -> list[dict]:
+    clusters = render._clusters_clearing_relevance_floor(report, report.clusters)
+    if report.clusters and not clusters:
+        return []
+    candidates = render._candidates_for_auxiliary_sections(report, report.clusters, clusters)
+    lines = render._render_top_comments(report, candidates=candidates, clusters=clusters)
+    quotes: list[dict] = []
+    for line in lines:
+        if not line.startswith("- "):
+            continue
+        parts = line[2:].split(" — ")
+        head = _PRES_QUOTE_HEAD.match(parts[0])
+        if not head:
+            continue
+        url = next((part for part in parts[1:] if part.startswith(("http://", "https://"))), "")
+        tail = parts[-1] if len(parts) > 1 else ""
+        quotes.append({
+            "quote": head.group("quote"),
+            "attribution": head.group("attribution"),
+            "url": url,
+            "kind": next((kind for kind in _PRES_QUOTE_KINDS if tail.startswith(kind)), ""),
+            "funny": tail.endswith("funny"),
+        })
+    return quotes
+
+
+def _pres_markets(report: schema.Report) -> list[dict]:
+    markets: list[dict] = []
+    for line in render._render_polymarket_markets(report, limit=PRESENTATION_MARKET_LIMIT):
+        if not line.startswith("- "):
+            continue
+        parts = line[2:].split(" — ")
+        url = next((part for part in parts[1:] if part.startswith(("http://", "https://"))), "")
+        extra = [part for part in parts[1:] if part != url]
+        markets.append({"odds": parts[0], "url": url, "extra": " · ".join(extra)})
+    return markets
+
+
+def _pres_source_counts(reports: Sequence[schema.Report]) -> list[tuple[str, int]]:
+    totals: dict[str, int] = {}
+    for report in reports:
+        for source, items in report.items_by_source.items():
+            if source == "corpus" or not items:
+                continue
+            totals[source] = totals.get(source, 0) + len(items)
+    return sorted(totals.items(), key=lambda pair: (-pair[1], pair[0]))
+
+
+# --- markup ------------------------------------------------------------------
+
+
+def _pres_esc(value: object) -> str:
+    return html.escape(str(value or ""))
+
+
+def _pres_href(url: str) -> str | None:
+    escaped = html.escape(url or "", quote=True)
+    if not escaped or not escaped.lower().startswith(("http://", "https://")):
+        return None
+    return escaped if _is_safe_link_url(escaped) else None
+
+
+def _pres_link(url: str, text: str, css_class: str = "") -> str:
+    href = _pres_href(url)
+    class_attr = f' class="{css_class}"' if css_class else ""
+    if not href:
+        return f"<span{class_attr}>{text}</span>"
+    return f'<a{class_attr} href="{href}" target="_blank" rel="noopener noreferrer">{text}</a>'
+
+
+def _pres_source_class(source: str) -> str:
+    return "src-" + re.sub(r"[^a-z0-9]+", "-", (source or "other").lower()).strip("-")
+
+
+def _pres_hero(
+    topic: str,
+    report: schema.Report,
+    source_counts: list[tuple[str, int]],
+    stories_by_entity: list[tuple[str, list[dict]]],
+    quotes: list[dict],
+) -> str:
+    from . import dates
+
+    total = sum(count for _, count in source_counts)
+    story_total = sum(len(stories) for _, stories in stories_by_entity)
+    window = dates.format_window(report.range_from, report.range_to) or ""
+    tiles = [
+        (total, "items found"),
+        (len(source_counts), "sources with results"),
+        (story_total, "stories"),
+        (len(quotes), "community voices"),
+    ]
+    tile_html = "".join(
+        f'<div class="tile"><div class="tile-num">{value:,}</div>'
+        f'<div class="tile-label">{_pres_esc(label)}</div></div>'
+        for value, label in tiles
+    )
+    return (
+        '<header class="hero">\n'
+        '  <div class="eyebrow"><span class="dot"></span>last30days · research brief</div>\n'
+        f"  <h1>{_pres_esc(topic)}</h1>\n"
+        f'  <div class="window">{_pres_esc(window)}</div>\n'
+        f'  <div class="tiles">{tile_html}</div>\n'
+        "</header>"
+    )
+
+
+def _pres_synthesis_section(synthesis_md: str | None) -> str:
+    wrapped, bounds = _wrap_untrusted_synthesis(synthesis_md)
+    if not wrapped or not wrapped.strip() or bounds is None:
+        return (
+            '<section class="card pending">\n'
+            "  <h2>Synthesis</h2>\n"
+            "  <p>The written report is not on this page yet. It appears here once the "
+            "synthesis is finished; until then the evidence below is the raw picture.</p>\n"
+            "</section>"
+        )
+    md = _promote_prose_labels(wrapped)
+    body = _markdown_to_html(md, untrusted_bounds=bounds)
+    return f'<section class="card synthesis">\n{body}\n</section>'
+
+
+def _pres_stories_section(stories: list[dict], entity: str | None) -> str:
+    heading = f"Stories · {_pres_esc(entity)}" if entity else "Top stories"
+    if not stories:
+        return (
+            f'<section><h2 class="section-title">{heading}</h2>'
+            '<p class="empty">Nothing cleared the relevance floor this window.</p></section>'
+        )
+    cards = []
+    for index, story in enumerate(stories, start=1):
+        pills = "".join(f'<span class="pill">{_pres_esc(source)}</span>' for source in story["sources"])
+        flag = (
+            f'<span class="pill warn">{_pres_esc(story["uncertainty"])}</span>'
+            if story["uncertainty"] else ""
+        )
+        items = []
+        for item in story["items"]:
+            same_title = item["title"] == story["title"] and len(story["items"]) == 1
+            label = f'Open on {_pres_esc(item["source_label"])} ↗' if same_title else _pres_esc(item["title"])
+            meta = " · ".join(
+                _pres_esc(part) for part in (item["actor"], item["date"], item["engagement"]) if part
+            )
+            items.append(
+                f'<li class="{_pres_source_class(item["source"])}">'
+                f'<span class="src">{_pres_esc(item["source_label"])}</span>'
+                f'{_pres_link(item["url"], label, "item-title")}'
+                + (f'<div class="item-meta">{meta}</div>' if meta else "")
+                + "</li>"
+            )
+        count = story["count"]
+        cards.append(
+            '<article class="story">\n'
+            f'  <div class="story-head"><span class="rank">{index:02d}</span>'
+            f'<h3>{_pres_esc(story["title"])}</h3></div>\n'
+            f'  <div class="pills">{pills}{flag}'
+            f'<span class="count">{count} item{"s" if count != 1 else ""}</span></div>\n'
+            f'  <ul class="items">{"".join(items)}</ul>\n'
+            "</article>"
+        )
+    return (
+        f'<section><h2 class="section-title">{heading}</h2>\n'
+        f'<div class="stories">\n{chr(10).join(cards)}\n</div></section>'
+    )
+
+
+def _pres_quotes_section(quotes: list[dict]) -> str:
+    if not quotes:
+        return ""
+    cards = []
+    for quote in quotes:
+        tags = []
+        if quote["kind"]:
+            tags.append(f'<span class="tag">{_pres_esc(quote["kind"])}</span>')
+        if quote["funny"]:
+            tags.append('<span class="tag fun">funny</span>')
+        cards.append(
+            '<figure class="quote">\n'
+            f'  <blockquote>{_pres_esc(quote["quote"])}</blockquote>\n'
+            f'  <figcaption>{_pres_link(quote["url"], _pres_esc(quote["attribution"]))}'
+            f'{"".join(tags)}</figcaption>\n'
+            "</figure>"
+        )
+    return (
+        '<section><h2 class="section-title">What people are saying</h2>\n'
+        f'<div class="quotes">\n{chr(10).join(cards)}\n</div></section>'
+    )
+
+
+def _pres_markets_section(markets: list[dict]) -> str:
+    if not markets:
+        return ""
+    rows = "".join(
+        f'<li>{_pres_link(market["url"], _pres_esc(market["odds"]))}'
+        + (f'<span class="item-meta">{_pres_esc(market["extra"])}</span>' if market["extra"] else "")
+        + "</li>"
+        for market in markets
+    )
+    return (
+        '<section><h2 class="section-title">Prediction markets</h2>\n'
+        f'<ul class="card markets">{rows}</ul></section>'
+    )
+
+
+def _pres_sources_section(source_counts: list[tuple[str, int]]) -> str:
+    if not source_counts:
+        return ""
+    peak = max(count for _, count in source_counts)
+    rows = "".join(
+        f'<div class="bar-row {_pres_source_class(source)}">'
+        f'<span class="bar-label">{_pres_esc(render._source_label(source))}</span>'
+        f'<span class="bar-track"><span class="bar" style="width:{max(4, round(100 * count / peak))}%"></span></span>'
+        f'<span class="bar-num">{count:,}</span></div>'
+        for source, count in source_counts
+    )
+    return (
+        '<section><h2 class="section-title">Where the evidence came from</h2>\n'
+        f'<div class="card bars">{rows}</div></section>'
+    )
+
+
+def _pres_colophon(topic: str, report: schema.Report) -> str:
+    generated = report.generated_at[:16].replace("T", " ") if report.generated_at else (
+        datetime.now().strftime("%Y-%m-%d %H:%M")
+    )
+    return (
+        '<footer class="colophon">'
+        f"Generated {_pres_esc(generated)} by /last30days v{_pres_esc(render._skill_version())} · "
+        "this page is replaced by your next search · "
+        f're-run: <code>/last30days {_pres_esc(topic)}</code></footer>'
+    )
+
+
+_PRES_TEMPLATE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>last30days · {title}</title>
+<style>
+{css}
+</style>
+</head>
+<body>
+<main>
+{body}
+</main>
+</body>
+</html>
+"""
+
+_PRES_CSS = """
+:root {
+  --bg: #0b0b0f; --bg-2: #13131a; --card: #17171f; --border: #262631;
+  --fg: #f4f4f6; --muted: #a3a3b2; --subtle: #6e6e7e;
+  --accent: #a78bfa; --accent-2: #22d3ee; --warn: #f59e0b;
+  --mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f7f7fb; --bg-2: #ffffff; --card: #ffffff; --border: #e4e4ec;
+    --fg: #16161d; --muted: #4b4b5a; --subtle: #80808f;
+    --accent: #7c3aed; --accent-2: #0891b2; --warn: #b45309;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--fg); }
+body {
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, system-ui, sans-serif;
+  font-size: 16px; line-height: 1.6; -webkit-font-smoothing: antialiased;
+}
+main { max-width: 1080px; margin: 0 auto; padding: 3rem 1.5rem 5rem; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+section { margin-top: 3rem; }
+.hero {
+  padding: 2.5rem 2rem; border: 1px solid var(--border); border-radius: 20px;
+  background:
+    radial-gradient(1200px 300px at 0% 0%, color-mix(in srgb, var(--accent) 22%, transparent), transparent),
+    radial-gradient(800px 260px at 100% 100%, color-mix(in srgb, var(--accent-2) 16%, transparent), transparent),
+    var(--bg-2);
+}
+.eyebrow { font-family: var(--mono); font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); display: flex; align-items: center; gap: .5rem; }
+.eyebrow .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent-2); box-shadow: 0 0 12px var(--accent-2); }
+.hero h1 { font-size: clamp(30px, 5vw, 48px); line-height: 1.1; margin: .75rem 0 .5rem; letter-spacing: -0.02em; }
+.window { color: var(--muted); font-family: var(--mono); font-size: 13px; }
+.tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .75rem; margin-top: 1.75rem; }
+.tile { background: color-mix(in srgb, var(--card) 85%, transparent); border: 1px solid var(--border); border-radius: 14px; padding: 1rem 1.1rem; }
+.tile-num { font-size: 28px; font-weight: 700; letter-spacing: -0.02em; }
+.tile-label { color: var(--subtle); font-size: 13px; }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 1.5rem 1.75rem; }
+.synthesis h2 { font-size: 20px; margin: 1.75rem 0 .75rem; }
+.synthesis h2:first-child { margin-top: 0; }
+.synthesis p, .synthesis li { color: var(--muted); }
+.synthesis strong { color: var(--fg); }
+.synthesis blockquote { margin: 1rem 0; padding: .25rem 0 .25rem 1rem; border-left: 3px solid var(--accent); color: var(--fg); }
+.synthesis pre { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 1rem; overflow-x: auto; font-size: 13px; }
+.synthesis table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.synthesis th, .synthesis td { text-align: left; padding: .6rem .75rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+.pending { border-style: dashed; color: var(--muted); }
+.pending h2 { margin: 0 0 .5rem; font-size: 18px; color: var(--fg); }
+.pending p { margin: 0; }
+.section-title { font-size: 13px; font-family: var(--mono); text-transform: uppercase; letter-spacing: .1em; color: var(--subtle); margin: 0 0 1rem; font-weight: 600; }
+.empty { color: var(--muted); }
+.stories { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+.story { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 1.25rem 1.35rem; transition: border-color .15s, transform .15s; }
+.story:hover { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); transform: translateY(-2px); }
+.story-head { display: flex; gap: .75rem; align-items: baseline; }
+.rank { font-family: var(--mono); color: var(--accent); font-weight: 700; font-size: 14px; }
+.story h3 { margin: 0; font-size: 17px; line-height: 1.35; }
+.pills { display: flex; flex-wrap: wrap; gap: .35rem; margin: .75rem 0 .5rem; align-items: center; }
+.pill { font-size: 12px; padding: .15rem .55rem; border-radius: 999px; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
+.pill.warn { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+.count { font-size: 12px; color: var(--subtle); margin-left: auto; }
+.items { list-style: none; margin: 0; padding: 0; }
+.items li { padding: .6rem 0 .6rem .8rem; border-top: 1px solid var(--border); border-left: 3px solid var(--src, var(--border)); margin-left: -.1rem; }
+.src { display: inline-block; font-family: var(--mono); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--subtle); margin-right: .5rem; }
+.item-title { color: var(--fg); font-weight: 500; }
+.item-meta { color: var(--subtle); font-size: 13px; margin-top: .15rem; }
+.quotes { columns: 3 280px; column-gap: 1rem; }
+.quote { break-inside: avoid; margin: 0 0 1rem; background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 1.1rem 1.25rem; }
+.quote blockquote { margin: 0 0 .75rem; font-size: 15.5px; line-height: 1.55; }
+.quote blockquote::before { content: "\\201C"; color: var(--accent); font-size: 28px; line-height: 0; vertical-align: -0.35em; margin-right: .15rem; }
+.quote figcaption { font-size: 13px; color: var(--muted); display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
+.quote figcaption a { color: var(--muted); }
+.tag { font-family: var(--mono); font-size: 11px; padding: .05rem .45rem; border-radius: 6px; border: 1px solid var(--border); color: var(--subtle); }
+.tag.fun { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, var(--border)); }
+.markets { list-style: none; margin: 0; }
+.markets li { padding: .6rem 0; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; }
+.markets li:last-child { border-bottom: 0; }
+.bars { display: grid; gap: .55rem; }
+.bar-row { display: grid; grid-template-columns: 9rem 1fr 3.5rem; gap: .75rem; align-items: center; font-size: 14px; }
+.bar-label { color: var(--muted); }
+.bar-track { height: 10px; background: var(--bg); border-radius: 999px; overflow: hidden; }
+.bar { display: block; height: 100%; border-radius: 999px; background: var(--src, var(--accent)); }
+.bar-num { text-align: right; font-family: var(--mono); color: var(--subtle); }
+.src-reddit { --src: #ff5700; } .src-x { --src: #1d9bf0; } .src-youtube { --src: #ff0033; }
+.src-tiktok { --src: #25f4ee; } .src-instagram { --src: #e1306c; } .src-hackernews { --src: #ff6600; }
+.src-github { --src: #8b949e; } .src-polymarket { --src: #2e5cff; } .src-bluesky { --src: #0085ff; }
+.src-podcasts { --src: #9b5de5; } .src-grounding { --src: #10b981; } .src-threads { --src: #a3a3a3; }
+.src-linkedin { --src: #0a66c2; } .src-digg { --src: #facc15; }
+.colophon { margin-top: 3.5rem; padding-top: 1.5rem; border-top: 1px solid var(--border); color: var(--subtle); font-size: 13px; }
+.colophon code { font-family: var(--mono); background: var(--card); padding: .1rem .4rem; border-radius: 6px; color: var(--accent); }
+@media (max-width: 760px) {
+  .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stories { grid-template-columns: 1fr; }
+  .bar-row { grid-template-columns: 6.5rem 1fr 3rem; }
+  .hero { padding: 1.75rem 1.25rem; }
+}
+@media print {
+  .story:hover { transform: none; }
+  .hero { background: none; }
+}
+""".strip()
